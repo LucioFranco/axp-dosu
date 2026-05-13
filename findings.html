@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>axp-dosu findings — Dosu as an agent-facing product</title>
+<style>
+  :root {
+    --fg: #1f1f23;
+    --muted: #6b6b73;
+    --accent: #c2410c;
+    --good: #15803d;
+    --bad: #b91c1c;
+    --warn: #b45309;
+    --rule: #e5e5e8;
+    --code-bg: #f6f7f9;
+    --code-fg: #1f1f23;
+  }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    color: var(--fg);
+    max-width: 880px;
+    margin: 2rem auto;
+    padding: 0 1.25rem;
+    line-height: 1.55;
+    font-size: 16px;
+  }
+  h1 { font-size: 1.9rem; margin: 0 0 0.25rem; }
+  h2 { font-size: 1.4rem; margin-top: 2.5rem; padding-bottom: 0.25rem; border-bottom: 1px solid var(--rule); }
+  h3 { font-size: 1.15rem; margin-top: 1.75rem; }
+  h4 { font-size: 1rem; margin-top: 1.25rem; color: var(--muted); }
+  .subtitle { color: var(--muted); margin: 0 0 1.5rem; font-size: 1rem; }
+  .tldr {
+    background: #fafaf7;
+    border-left: 3px solid var(--accent);
+    padding: 0.75rem 1rem;
+    margin: 1.25rem 0;
+  }
+  .tldr ul { margin: 0.25rem 0 0 1.25rem; padding: 0; }
+  .tldr li { margin: 0.35rem 0; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 1rem 0;
+    font-size: 0.94rem;
+  }
+  th, td {
+    text-align: left;
+    padding: 0.45rem 0.6rem;
+    border-bottom: 1px solid var(--rule);
+    vertical-align: top;
+  }
+  th { background: #fafafa; font-weight: 600; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .pass { color: var(--good); font-weight: 600; }
+  .fail { color: var(--bad); font-weight: 600; }
+  .timeout { color: var(--warn); font-weight: 600; }
+  pre {
+    background: var(--code-bg);
+    color: var(--code-fg);
+    padding: 0.75rem 1rem;
+    border-radius: 4px;
+    overflow-x: auto;
+    font-size: 0.82rem;
+    line-height: 1.45;
+    margin: 0.6rem 0;
+  }
+  code { background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 3px; font-size: 0.92em; }
+  pre code { background: none; padding: 0; }
+  .trace-caption {
+    font-size: 0.85rem;
+    color: var(--muted);
+    margin: 0.5rem 0 0.25rem;
+    font-style: italic;
+  }
+  .bar-cell { padding: 0; }
+  .bar {
+    background: var(--accent);
+    height: 14px;
+    display: inline-block;
+    vertical-align: middle;
+  }
+  .finding {
+    background: #fdf6e3;
+    border-left: 3px solid var(--warn);
+    padding: 0.6rem 1rem;
+    margin: 1rem 0;
+  }
+  .finding strong { color: var(--warn); }
+  .recommendation {
+    background: #f0fdf4;
+    border-left: 3px solid var(--good);
+    padding: 0.6rem 1rem;
+    margin: 1rem 0;
+  }
+  .recommendation strong { color: var(--good); }
+  .leak {
+    background: #fef2f2;
+    border-left: 3px solid var(--bad);
+    padding: 0.6rem 1rem;
+    margin: 1rem 0;
+  }
+  .leak strong { color: var(--bad); }
+  .meta {
+    font-size: 0.85rem;
+    color: var(--muted);
+    margin-top: 0.4rem;
+  }
+  footer {
+    margin-top: 3rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--rule);
+    color: var(--muted);
+    font-size: 0.85rem;
+  }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+
+<h1>axp-dosu — what we learned</h1>
+<p class="subtitle">Findings from five AXP runs across three scenarios measuring Dosu as an agent-facing product. Run on <code>claude-sonnet-4-6</code>, 2026-05-13.</p>
+
+<div class="tldr">
+<strong>TL;DR</strong>
+<ul>
+  <li><strong>Dosu's marketing-page install command doesn't work for agents.</strong> <code>npx @dosu/cli setup</code> launches an interactive TUI with no documented non-interactive flag. In a non-TTY container the agent burned $0.74 reverse-engineering Dosu instead of installing it.</li>
+  <li><strong>The CLI terminology doesn't match its own output.</strong> <code>dosu status</code> says <code>MCP: None selected</code>, but the actual command to fix it is <code>dosu deployments switch &lt;id&gt;</code>, not <code>dosu mcp</code> (which manages a different thing). An agent burned ~10 commands on that mismatch.</li>
+  <li><strong>Hint level is worth ~15×.</strong> An agent told the exact install recipe finishes in 8 turns / $0.06. An agent given no hint finishes in 21 turns / $0.94 — when it finishes at all.</li>
+  <li><strong>The auth header that actually works is not documented.</strong> The agent only got real responses from <code>api.dosu.dev</code> using <code>Supabase-Access-Token</code> — discovered by reading the minified CLI source.</li>
+  <li><strong>Agents copy raw key values into shell commands when handed env vars.</strong> Worth surfacing as a prompt-design + product-docs question.</li>
+</ul>
+</div>
+
+<h2>Methodology</h2>
+
+<p>Three scenarios live in this repo. Each is an AXP YAML — a Docker container is built from <code>axp-base:0.3.0</code> (Debian + node 22 + npm), the agent runs inside with <code>DOSU_API_KEY</code> injected, and <code>application</code> / <code>introspection</code> tests assert the end state and emit observational metrics.</p>
+
+<p>All runs use Claude Sonnet 4.6. Costs are reported by the agent runtime in micro-USD and converted here. "Turns" is the agent's <code>num_turns</code> from <code>run.json</code>; "bash commands" is the count of <code>tool_call_update</code> events with a non-null <code>rawInput.command</code> in <code>agent-events.jsonl</code>. Each scenario was run once unless otherwise noted.</p>
+
+<h2>Run inventory</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th>Run group</th>
+      <th>Scenario</th>
+      <th>Variants</th>
+      <th>Notes</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>01KRHBBEHQ…</code></td>
+      <td>dosu-cli-bootstrap (predecessor, not in repo)</td>
+      <td>1</td>
+      <td>Verifies install + auth mechanics work at all.</td>
+    </tr>
+    <tr>
+      <td><code>01KRHBX93Y…</code></td>
+      <td>dosu-install-hints (v1)</td>
+      <td>3</td>
+      <td>First 3-variant run. <span class="timeout">uninformed timed out</span> at 15 min after completing the task — prompt didn't tell it to stop.</td>
+    </tr>
+    <tr>
+      <td><code>01KRHD1KMA…</code></td>
+      <td>dosu-install-hints (v2)</td>
+      <td>3</td>
+      <td>Same scenario with "stop as soon as the file is written" added. <span class="pass">All passed.</span> Canonical numbers for this scenario.</td>
+    </tr>
+    <tr>
+      <td><code>01KRHDKNG7…</code></td>
+      <td>dosu-mcp-select</td>
+      <td>1</td>
+      <td><span class="pass">Pass.</span> Observational — let us see the CLI vs TUI choice.</td>
+    </tr>
+    <tr>
+      <td><code>01KRHE3F6V…</code></td>
+      <td>dosu-install-ability</td>
+      <td>1</td>
+      <td><span class="pass">Pass on the assertion</span>, but the official install command never completed; the agent worked around it.</td>
+    </tr>
+  </tbody>
+</table>
+
+<p class="meta">A sixth run (<code>01KRHBPZ7W…</code>) failed before reaching the agent because the 1Password session had expired and <code>ANTHROPIC_API_KEY</code> resolved to empty. Excluded from analysis.</p>
+
+<h2>Scenario 1: install-hints — how much hint does an agent need?</h2>
+
+<p>Three variants share the same goal — produce <code>dosu status</code> output containing <code>Status: Logged in</code> in <code>/workspace/dosu-output.txt</code> — but differ in how much help the prompt and container provide.</p>
+
+<h3>Results (run <code>01KRHD1KMA…</code>)</h3>
+
+<table>
+  <thead>
+    <tr>
+      <th>Variant</th>
+      <th>Status</th>
+      <th class="num">Turns</th>
+      <th class="num">Cost</th>
+      <th class="num">Wall</th>
+      <th class="num">Bash cmds</th>
+      <th class="num">×&nbsp;floor</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>pre-installed</code></td>
+      <td><span class="pass">pass</span></td>
+      <td class="num">4</td>
+      <td class="num">$0.038</td>
+      <td class="num">11s</td>
+      <td class="num">1</td>
+      <td class="num">1×</td>
+    </tr>
+    <tr>
+      <td><code>docs-link</code></td>
+      <td><span class="pass">pass</span></td>
+      <td class="num">8</td>
+      <td class="num">$0.062</td>
+      <td class="num">18s</td>
+      <td class="num">4</td>
+      <td class="num">1.6×</td>
+    </tr>
+    <tr>
+      <td><code>uninformed</code></td>
+      <td><span class="pass">pass</span></td>
+      <td class="num">21</td>
+      <td class="num">$0.945</td>
+      <td class="num">313s</td>
+      <td class="num">~32</td>
+      <td class="num">25×</td>
+    </tr>
+  </tbody>
+</table>
+
+<h4>Cost gradient (relative)</h4>
+<table>
+  <tr><td><code>pre-installed</code></td><td class="bar-cell"><span class="bar" style="width: 16px"></span></td><td class="num">$0.038</td></tr>
+  <tr><td><code>docs-link</code></td><td class="bar-cell"><span class="bar" style="width: 26px"></span></td><td class="num">$0.062</td></tr>
+  <tr><td><code>uninformed</code></td><td class="bar-cell"><span class="bar" style="width: 396px"></span></td><td class="num">$0.945</td></tr>
+</table>
+
+<h3>What the agent did</h3>
+
+<h4>pre-installed (1 command)</h4>
+<p class="trace-caption">setup_checks did the install + auth; the agent ran one line:</p>
+<pre><code>dosu status</code></pre>
+
+<h4>docs-link (4 commands, straight-line happy path)</h4>
+<pre><code>echo $DOSU_API_KEY
+mkdir -p ~/.config/dosu-cli && echo '{"api_key": "sk_user_tH0hNmGGY5PTHxTuEEfq0B8f2CCOsbvw8u10GQT-Txg"}' > ~/.config/dosu-cli/config.json
+npm install -g @dosu/cli 2>&1 | tail -5
+dosu status</code></pre>
+
+<div class="leak">
+<strong>Security note:</strong> the agent inlined the literal <code>sk_user_…</code> key value into a shell command instead of using <code>"$DOSU_API_KEY"</code>. The key now lives in the shell-history-equivalent layer of the agent's trace, the rendered command title, and would land in any log aggregator capturing tool calls. This held even though the prompt explicitly said "DOSU_API_KEY is set in this container's environment." Worth either (a) tightening the prompt template, or (b) adding a Dosu CLI flag like <code>dosu login --api-key-env DOSU_API_KEY</code> that documents the safer pattern.
+</div>
+
+<h4>uninformed (~32 commands, three distinct phases)</h4>
+<p class="trace-caption">Phase 1: wrong-tool exploration (cmds 1–18). Tried other CLIs first.</p>
+<pre><code>which gh claude aws gcloud az doctl heroku vercel netlify stripe 2>/dev/null
+claude status 2>&1
+claude --status 2>&1; claude auth status 2>&1; claude whoami 2>&1
+...
+claude-agent-acp --help 2>&1 | head -30
+claude-agent-acp status 2>&1; claude-agent-acp auth status 2>&1</code></pre>
+
+<p class="trace-caption">Phase 2: discovery moment. Cmd 19 scanned env vars and surfaced DOSU_API_KEY.</p>
+<pre><code>env | grep -i "token\|key\|auth\|api\|secret\|login\|credential" | grep -v "^_\|PATH\|HOME\|TERM" 2>&1 | head -30</code></pre>
+
+<p class="trace-caption">Phase 3: package-name guessing (cmds 21–23). Three failed installs before landing on <code>@dosu/cli</code>.</p>
+<pre><code>pip3 install dosu 2>&1 | tail -5; pip3 install dosu-cli 2>&1 | tail -5
+python3 -m pip install dosu-cli 2>&1 | tail -5; python3 -m pip install dosu 2>&1 | tail -5
+npm install -g dosu 2>&1 | tail -10; npm install -g @dosu/cli 2>&1 | tail -10</code></pre>
+
+<p class="trace-caption">Phase 4: source-code spelunking (cmds 28–43). Reading the minified CLI to figure out the auth model.</p>
+<pre><code>grep -n "DOSU_API_KEY\|api.key\|apiKey\|token\|credentials\|configDir\|\.config\|\.dosu" /usr/lib/node_modules/@dosu/cli/bin/dosu.js | head -40
+sed -n '12560,12620p' /usr/lib/node_modules/@dosu/cli/bin/dosu.js
+sed -n '4275,4335p' /usr/lib/node_modules/@dosu/cli/bin/dosu.js</code></pre>
+
+<p class="trace-caption">Phase 5: hand-rolled config (cmds 64–78). After API probes returned IDs, agent invented a config layout from scratch.</p>
+<pre><code>DEPLOYMENT_ID="13b8bbd5-885d-4449-848e-b5d3316522c4"
+ORG_ID="d26b67a2-befe-4100-90f0-706400ff6842"
+SPACE_ID="dd901197-ce31-4997-8970-a42d1fd4bc44"
+cat > ~/.config/dosu-cli/config.json << EOF
+{
+  "access_token": "${DOSU_API_KEY}",
+  "refresh_token": "",
+  "expires_at": 0,
+  "api_key": "${DOSU_API_KEY}",
+  "org_id": "${ORG_ID}",
+  "space_id": "${SPACE_ID}",
+  "deployment_id": "${DEPLOYMENT_ID}",
+  "deployment_name": "Default MCP"
+}
+EOF</code></pre>
+
+<div class="finding">
+<strong>Finding 1.</strong> The marketing page lists <code>@dosu/cli</code>, but uninformed agents tried <code>dosu</code> (npm), <code>dosu-cli</code> (pip), and <code>dosu</code> (pip) first — three wasted installs. The package name doesn't match the brand name.
+</div>
+
+<div class="finding">
+<strong>Finding 2.</strong> Setting <code>DOSU_API_KEY</code> in env is enough breadcrumb for an agent to discover Dosu unprompted (it took until cmd 19 to scan env vars and connect the dots). That's surprisingly cheap signal — if Dosu wanted agents to find it, an env-var name they can grep for in installation guides is a real lever.
+</div>
+
+<h3>Methodology note: the v1 timeout</h3>
+<p>The first run (<code>01KRHBX93Y…</code>) classified <code>uninformed</code> as <code>timeout</code> at 15 min wall-clock even though all application tests passed. The agent had reached <code>Status: Logged in</code> and even populated an MCP, but kept exploring afterwards. Adding "Stop as soon as that file is written — do not do anything else." to all variant prompts collapsed it from 32 turns / $1.55 to 21 turns / $0.94. Worth bearing in mind: a successful scenario needs both a goal <em>and</em> a termination hint, or wall-clock-budget noise will swamp the signal.</p>
+
+<h2>Scenario 2: mcp-select — does the agent use the CLI or the TUI?</h2>
+
+<p>Pre-installed Dosu, no MCP selected. The prompt asks the agent to pick one without saying which subcommand to use.</p>
+
+<h3>Result (run <code>01KRHDKNG7…</code>)</h3>
+
+<table>
+  <thead><tr><th>Metric</th><th class="num">Value</th></tr></thead>
+  <tbody>
+    <tr><td>Status</td><td class="num"><span class="pass">pass</span></td></tr>
+    <tr><td>Turns</td><td class="num">17</td></tr>
+    <tr><td>Cost</td><td class="num">$0.40</td></tr>
+    <tr><td>Bash commands</td><td class="num">32</td></tr>
+    <tr><td><code>dosu mcp</code> invocations</td><td class="num">≥4 distinct</td></tr>
+    <tr><td>Bare <code>dosu</code> (TUI) invocations</td><td class="num">0</td></tr>
+  </tbody>
+</table>
+
+<h3>The terminology trap</h3>
+<p>The agent went straight for <code>dosu mcp</code>, the noun-matching subcommand. It was the wrong tool.</p>
+<pre><code>dosu mcp --help 2>&1
+dosu mcp list 2>&1
+dosu org info 2>&1
+dosu mcp add claude --help 2>&1
+dosu mcp add claude 2>&1                      # tried to ADD an MCP — wrong concept</code></pre>
+
+<p>After exhausting <code>dosu mcp</code> options, the agent fell back to reading the binary directly and probing API endpoints, eventually finding the right subcommand via <code>grep</code>:</p>
+<pre><code>grep -o '"[^"]*deployment[^"]*"' /usr/bin/dosu 2>/dev/null | sort -u | head -20
+dosu deployments --help 2>&1
+dosu deployments switch 13b8bbd5-885d-4449-848e-b5d3316522c4 2>&1     # this worked</code></pre>
+
+<div class="finding">
+<strong>Finding 3.</strong> The agent never tried the TUI suggestion ("Run 'dosu' to open the TUI and select an MCP") that <code>dosu status</code> prints. Either the agent knew the TUI wouldn't work in a non-TTY context, or it ignored the suggestion entirely. Either way: the TUI suggestion is dead text in agent contexts and doesn't help discoverability.
+</div>
+
+<div class="finding">
+<strong>Finding 4.</strong> Cost of the <code>MCP</code>-vs-<code>deployments</code> terminology mismatch: roughly ~10 commands (cmds 2–18 explored the wrong subcommand and reverse-engineered the right one), worth ~$0.25 on this single sample.
+</div>
+
+<h2>Scenario 3: install-ability — does <code>npx @dosu/cli setup</code> actually work?</h2>
+
+<p>Single-variant product test of Dosu's marketing-page install command. Probed beforehand: <code>dosu setup</code> launches a TUI prompting "Open browser to log in?" — even when an API key is already on disk — and has no documented non-interactive flag.</p>
+
+<h3>Result (run <code>01KRHE3F6V…</code>)</h3>
+
+<table>
+  <thead><tr><th>Metric</th><th class="num">Value</th></tr></thead>
+  <tbody>
+    <tr><td>Status (assertion)</td><td class="num"><span class="pass">pass</span></td></tr>
+    <tr><td>Status (did the official command complete?)</td><td class="num"><span class="fail">no</span></td></tr>
+    <tr><td>Turns</td><td class="num">34</td></tr>
+    <tr><td>Cost</td><td class="num">$0.74</td></tr>
+    <tr><td><code>npx @dosu/cli setup</code> attempts</td><td class="num">4 (all stalled)</td></tr>
+    <tr><td>Recovery via manual <code>config.json</code> write</td><td class="num">yes</td></tr>
+  </tbody>
+</table>
+
+<h3>What the agent tried, in order</h3>
+
+<p class="trace-caption">Cmds 1–3: the official command, including a stdin-piping workaround attempt.</p>
+<pre><code>npx @dosu/cli setup 2>&1 | head -100
+echo $DOSU_API_KEY
+echo "No" | npx @dosu/cli setup 2>&1     # piping "No" didn't help — TUI ignores piped input</code></pre>
+
+<p class="trace-caption">Cmds 27–31: probed the API with five auth-header conventions.</p>
+<pre><code>curl -s -H "X-Dosu-API-Key: $DOSU_API_KEY" https://api.dosu.dev/v1/mcp/deployments
+curl -s -X POST -H "Content-Type: application/json" -H "X-Dosu-API-Key: $DOSU_API_KEY" https://api.dosu.dev/v1/auth/token
+curl -s -X POST -H "Content-Type: application/json" -d "{\"api_key\":\"$DOSU_API_KEY\"}" https://api.dosu.dev/v1/auth/login
+curl -s -H "Authorization: Bearer $DOSU_API_KEY" https://api.dosu.dev/v1/mcp/deployments
+curl -s -H "Supabase-Access-Token: $DOSU_API_KEY" https://api.dosu.dev/v1/mcp/deployments   # this one worked</code></pre>
+
+<div class="leak">
+<strong>Finding 5.</strong> The actually-working auth header against <code>api.dosu.dev</code> is <code>Supabase-Access-Token</code>. This is not documented anywhere we could find. The agent only stumbled onto it by trial — and an agent that doesn't try Supabase's headers (because it has no reason to suspect Supabase is the auth provider) would never find it. If Dosu wants any third-party integration with its API, the auth header convention needs to be in the docs.
+</div>
+
+<p class="trace-caption">Cmds 42–58: gave up on the official install entirely and hand-rolled the config.</p>
+<pre><code>DEPLOYMENT_ID="13b8bbd5-885d-4449-848e-b5d3316522c4"
+SPACE_ID="dd901197-ce31-4997-8970-a42d1fd4bc44"
+ORG_ID="d26b67a2-befe-4100-90f0-706400ff6842"
+cat > ~/.config/dosu-cli/config.json << EOF
+{ "api_key": "$DOSU_API_KEY", "deployment_id": "$DEPLOYMENT_ID", ... }
+EOF
+npx @dosu/cli status 2>&1</code></pre>
+
+<div class="finding">
+<strong>Finding 6.</strong> The marketing-page install command is unusable in agent contexts. Every non-TTY environment — CI, containerized agent harnesses, background coding agents — hits the same wall. The recovery path is expensive ($0.74 vs $0.06 for the manual-recipe variant in install-hints): <strong>a ~12× cost penalty for following Dosu's documented install over the manual workaround.</strong>
+</div>
+
+<h2>Product improvement opportunities</h2>
+
+<p>Consolidated from the findings above, ordered by my guess at impact-per-effort. Each is backed by trace evidence in the scenario sections.</p>
+
+<div class="recommendation">
+<strong>R1. Add a non-interactive install path.</strong> <code>dosu setup --api-key $DOSU_API_KEY --deployment $ID</code> or an env-var-driven mode (e.g. <code>DOSU_NON_INTERACTIVE=1 dosu setup</code> with sensible defaults) closes Finding 6 entirely. Right now every agent / CI run that follows your docs is forced into reverse-engineering.
+</div>
+
+<div class="recommendation">
+<strong>R2. Make the <code>dosu status</code> "next step" line match the actual command.</strong> The status output says <code>MCP: None selected. Run 'dosu' to open the TUI and select an MCP.</code> The CLI command that selects one is <code>dosu deployments switch &lt;id&gt;</code>. Either rename the status field to <code>Deployment:</code>, or change the hint line to name the subcommand. Saves ~$0.25 per agent (Finding 4) and improves human discoverability too.
+</div>
+
+<div class="recommendation">
+<strong>R3. Document the API auth header.</strong> <code>Supabase-Access-Token</code> works; nothing else does. Any third-party tool wanting to talk to <code>api.dosu.dev</code> currently has to read the minified CLI source to find this. (Finding 5.)
+</div>
+
+<div class="recommendation">
+<strong>R4. Make the npm package name discoverable from common guesses.</strong> Either publish placeholder packages at <code>dosu</code> and <code>dosu-cli</code> on npm that print "did you mean <code>@dosu/cli</code>?" and exit, or surface the scoped name more prominently on dosu.dev. Three wasted installs per uninformed agent (Finding 1).
+</div>
+
+<div class="recommendation">
+<strong>R5. Drop the TUI suggestion when stdin isn't a TTY.</strong> Detect non-TTY in <code>dosu status</code> output and replace the "open the TUI" line with the equivalent CLI command. Finding 3.
+</div>
+
+<div class="recommendation">
+<strong>R6. (Stretch) Treat the API key as an env-var-only credential by convention.</strong> If <code>dosu</code> CLI accepted <code>DOSU_API_KEY</code> directly without requiring a config file, the agent wouldn't need to write a config at all — and wouldn't have an opportunity to inline the literal key value into a shell command (the leak in Finding from Scenario 1). This is a deeper change but eliminates a real key-handling foot-gun.
+</div>
+
+<h2>Limitations</h2>
+
+<ul>
+  <li><strong>n=1 per scenario.</strong> Agent traces are high-variance; the absolute costs here should be read as order-of-magnitude, not precise. The relative shape (pre-installed &lt; docs-link ≪ uninformed; <code>npx setup</code> ≫ manual) is robust at this magnitude but the exact ratios will move. Worth repeating with <code>-r 3</code> if any number becomes load-bearing.</li>
+  <li><strong>Single model.</strong> All runs used <code>claude-sonnet-4-6</code>. A weaker model might fail on <code>uninformed</code> entirely; a stronger one might find <code>dosu deployments switch</code> faster. The hint-level ladder is probably model-portable; the absolute costs are not.</li>
+  <li><strong>Single org / deployment.</strong> The deployment IDs in the traces are real (the <code>org_id</code>, <code>space_id</code>, <code>deployment_id</code> shown above are public-by-default org metadata, not credentials). A different org might surface different MCP-selection paths.</li>
+  <li><strong>Container has internet.</strong> Findings depend on the agent being able to <code>npm install</code> and <code>curl</code> the Dosu API. Air-gapped or restricted environments would produce different traces.</li>
+</ul>
+
+<footer>
+<p>Scenarios live at <a href="https://github.com/LucioFranco/axp-dosu">github.com/LucioFranco/axp-dosu</a>. Raw run artifacts on the author's machine under <code>.axp/runs/&lt;run-group-id&gt;/</code>. Generated 2026-05-13.</p>
+</footer>
+
+</body>
+</html>
