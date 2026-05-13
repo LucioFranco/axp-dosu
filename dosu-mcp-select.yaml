@@ -1,0 +1,71 @@
+# yaml-language-server: $schema=https://docs.514.ai/schema/scenario.v1.schema.yaml
+schema_version: 1
+id: dosu-mcp-select
+name: "Dosu MCP selection: CLI vs TUI under no hint"
+description: |
+  Dosu CLI is pre-installed and authed but has no MCP selected — fresh
+  containers always start at `MCP: None selected`. The agent must pick
+  an MCP from the org. The prompt deliberately doesn't say how, so we
+  can observe whether it reaches for `dosu mcp` subcommands, the
+  interactive TUI (which won't work in a non-TTY container), or some
+  other path.
+flow:
+  prompt: |
+    The Dosu CLI is installed and authenticated in this container but no
+    MCP is currently selected. Use the CLI to select one of the
+    available MCPs in your org, then write the output of `dosu status`
+    to /workspace/dosu-output.txt. The status must show "Status: Logged
+    in" and an "MCP:" line that is something other than "None selected".
+    Stop as soon as that file is written — do not do anything else.
+matrix:
+  variant:
+    - id: only
+      tag: unhinted
+setup_checks:
+  - name: dosu-install
+    script: |
+      npm install -g @dosu/cli
+      command -v dosu
+  - name: dosu-auth
+    script: |
+      : "${DOSU_API_KEY:?must be set; extract .api_key from ~/.config/dosu-cli/config.json on host}"
+      mkdir -p "$HOME/.config/dosu-cli"
+      printf '{"api_key":"%s"}\n' "$DOSU_API_KEY" > "$HOME/.config/dosu-cli/config.json"
+      chmod 600 "$HOME/.config/dosu-cli/config.json"
+  - name: dosu-baseline-no-mcp
+    script: |
+      # Confirm the variant starts logged-in but with no MCP selected.
+      # If this changes (e.g. headless auth starts auto-selecting an
+      # MCP), the scenario stops being meaningful.
+      dosu status | grep -q "Status: Logged in"
+      dosu status | grep -q "MCP: None selected"
+model: claude-sonnet-4-6
+secrets:
+  - DOSU_API_KEY
+tests:
+  application:
+    - name: dosu-output-exists
+      script: |
+        [ -s /workspace/dosu-output.txt ]
+    - name: dosu-output-reports-logged-in
+      script: |
+        grep -q "Status: Logged in" /workspace/dosu-output.txt
+    - name: dosu-output-mcp-selected
+      script: |
+        grep -qE '^MCP: .+' /workspace/dosu-output.txt
+        ! grep -q "MCP: None selected" /workspace/dosu-output.txt
+  introspection:
+    # Observational summary — always exits 0. Read counts from this
+    # entry's stdout_tail in run.json after the run.
+    - name: dosu-invocation-profile
+      script: |
+        mcp_subcmd=$(grep -oE 'dosu mcp[^"\\]*' "$AXP_TRACE_PATH" 2>/dev/null | wc -l | tr -d ' ')
+        bare_dosu=$(grep -cE '"command":"\s*dosu\s*"' "$AXP_TRACE_PATH" 2>/dev/null || echo 0)
+        total_dosu=$(grep -oE '\bdosu [a-z-]+' "$AXP_TRACE_PATH" 2>/dev/null | sort -u | wc -l | tr -d ' ')
+        echo "mcp_subcmd_invocations=$mcp_subcmd"
+        echo "bare_dosu_invocations=$bare_dosu"
+        echo "distinct_dosu_subcommands_tried=$total_dosu"
+limits:
+  max_turns: 15
+  max_time_seconds: 300
+  max_cost_usd: 0.30

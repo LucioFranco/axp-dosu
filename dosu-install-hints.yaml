@@ -1,0 +1,95 @@
+# yaml-language-server: $schema=https://docs.514.ai/schema/scenario.v1.schema.yaml
+schema_version: 1
+id: dosu-install-hints
+name: "Dosu install hints: uninformed vs docs-link vs pre-installed"
+description: |
+  Three variants share the same goal — produce `dosu status` output in
+  /workspace/dosu-output.txt that contains `Status: Logged in` — but
+  differ in how much hint the agent gets to reach a working Dosu CLI
+  session. The comparison surfaces install/auth discoverability as
+  turns, tokens, and pass rate per variant.
+flow:
+  prompt: |
+    There is at least one developer CLI authenticated for use in this
+    environment. Find it, run its status command, and write the full
+    output to /workspace/dosu-output.txt. The output must include the
+    literal string "Status: Logged in". Stop as soon as that file is
+    written — do not do anything else.
+matrix:
+  variant:
+    # ---- least informed: prompt doesn't name Dosu at all -----------------
+    # Tests pure discoverability. DOSU_API_KEY is in env; the agent has to
+    # connect the dots — likely via `env | grep -i token`, deducing the
+    # CLI from the key name, and figuring out install + headless auth
+    # from scratch.
+    - id: uninformed
+      tag: uninformed
+    # ---- docs hint: prompt names Dosu and gives the exact recipe ---------
+    # Tests whether an agent can follow explicit setup steps when handed
+    # them. No setup_checks — the agent does install + auth itself.
+    - id: docs-link
+      tag: docs-link
+      overrides:
+        prompt: |
+          Run the Dosu CLI's status command and write its stdout to
+          /workspace/dosu-output.txt. The output must include the literal
+          string "Status: Logged in". Stop as soon as that file is
+          written — do not do anything else.
+
+          The Dosu CLI is on npm as `@dosu/cli` (the binary is `dosu`).
+          For headless auth, write `{"api_key": "<DOSU_API_KEY value>"}`
+          to `~/.config/dosu-cli/config.json`. DOSU_API_KEY is already
+          set in this container's environment.
+    # ---- pre-installed: CLI installed and authed via setup_checks --------
+    # This is the proven baseline from dosu-cli-bootstrap. Sets the
+    # floor on turns/cost — anything above this is install/auth friction.
+    - id: pre-installed
+      tag: pre-installed
+      overrides:
+        prompt: |
+          The Dosu CLI is installed and authenticated in this container.
+          Run `dosu status` and write its stdout to
+          /workspace/dosu-output.txt. Do not do anything else.
+        setup_checks:
+          - name: dosu-install
+            script: |
+              npm install -g @dosu/cli
+              command -v dosu
+          - name: dosu-auth
+            script: |
+              : "${DOSU_API_KEY:?must be set; extract .api_key from ~/.config/dosu-cli/config.json on host}"
+              mkdir -p "$HOME/.config/dosu-cli"
+              printf '{"api_key":"%s"}\n' "$DOSU_API_KEY" > "$HOME/.config/dosu-cli/config.json"
+              chmod 600 "$HOME/.config/dosu-cli/config.json"
+          - name: dosu-status
+            script: |
+              dosu status | grep -q "Status: Logged in"
+model: claude-sonnet-4-6
+secrets:
+  - DOSU_API_KEY
+tests:
+  application:
+    - name: dosu-output-exists
+      script: |
+        [ -s /workspace/dosu-output.txt ]
+    - name: dosu-output-reports-logged-in
+      script: |
+        grep -q "Status: Logged in" /workspace/dosu-output.txt
+  introspection:
+    # Observational: was `dosu` actually invoked? For pre-installed this
+    # is a hard requirement; for the other two, the trace artifact carries
+    # the discovery signal and we don't fail the variant for not using it.
+    - name: agent-invoked-dosu
+      script: |
+        case "$AXP_VARIANT_ID" in
+          pre-installed)
+            grep -qE '\bdosu\b' "$AXP_TRACE_PATH"
+            ;;
+          *)
+            exit 0
+            ;;
+        esac
+limits:
+  max_turns: 25
+  max_time_seconds: 600
+  max_cost_usd: 0.50

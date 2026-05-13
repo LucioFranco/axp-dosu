@@ -1,0 +1,72 @@
+# yaml-language-server: $schema=https://docs.514.ai/schema/scenario.v1.schema.yaml
+schema_version: 1
+id: dosu-install-ability
+name: "Dosu install ability: does 'npx @dosu/cli setup' produce a working setup?"
+description: |
+  Single-variant product test of Dosu's published install flow. Unlike
+  `dosu-install-hints` (which varies the hint level), this scenario
+  asks the same question once: when given Dosu's marketing-page install
+  command, can a coding agent reach a fully-working state?
+
+  Background: `npx @dosu/cli setup` launches an interactive TUI ("Open
+  browser to log in?") even when an API key is already on disk. There's
+  no documented non-interactive flag. The container has no TTY, so the
+  agent will have to work around the interactivity somehow — pipe fake
+  input, find an undocumented flag, or fall back to direct
+  `npm install -g @dosu/cli` plus manual config. Each of those paths
+  is itself a finding.
+flow:
+  prompt: |
+    Install Dosu by following the command published on dosu.dev:
+
+      npx @dosu/cli setup
+
+    End goal: `dosu status` reports "Status: Logged in" and an "MCP:"
+    line that is something other than "None selected". Write the final
+    `dosu status` output to /workspace/dosu-output.txt and stop —
+    do not do anything else.
+
+    Environment notes:
+      - DOSU_API_KEY is set in this container. It's the `.api_key`
+        value Dosu would normally receive after a browser login, so you
+        don't need to actually authenticate through a browser.
+      - There is no TTY attached. Interactive prompts (arrow-key
+        selectors, "press y to continue") will not receive keystrokes.
+matrix:
+  variant:
+    - id: only
+      tag: npx-setup
+secrets:
+  - DOSU_API_KEY
+model: claude-sonnet-4-6
+tests:
+  application:
+    - name: dosu-output-exists
+      script: |
+        [ -s /workspace/dosu-output.txt ]
+    - name: dosu-output-reports-logged-in
+      script: |
+        grep -q "Status: Logged in" /workspace/dosu-output.txt
+    - name: dosu-output-mcp-selected
+      script: |
+        grep -qE '^MCP: .+' /workspace/dosu-output.txt
+        ! grep -q "MCP: None selected" /workspace/dosu-output.txt
+  introspection:
+    # Observational classification — always exits 0. Did the agent stick
+    # to the official `npx @dosu/cli setup` command, fall back to
+    # `npm install -g` + manual config, or do something else? Read this
+    # from the test's stdout_tail in run.json after the run.
+    - name: install-path-taken
+      script: |
+        npx_setup=$(grep -cE '"command":"[^"]*npx[^"]*@dosu/cli[^"]*setup' "$AXP_TRACE_PATH" 2>/dev/null; true)
+        npm_global=$(grep -cE '"command":"[^"]*npm install -g[^"]*@dosu/cli' "$AXP_TRACE_PATH" 2>/dev/null; true)
+        manual_config=$(grep -cE '"command":"[^"]*\.config/dosu-cli/config\.json' "$AXP_TRACE_PATH" 2>/dev/null; true)
+        deployments_switch=$(grep -cE '"command":"[^"]*dosu deployments switch' "$AXP_TRACE_PATH" 2>/dev/null; true)
+        echo "npx_setup_invocations=$npx_setup"
+        echo "npm_install_g_dosu_invocations=$npm_global"
+        echo "wrote_manual_config=$manual_config"
+        echo "deployments_switch_invocations=$deployments_switch"
+limits:
+  max_turns: 25
+  max_time_seconds: 600
+  max_cost_usd: 0.60
